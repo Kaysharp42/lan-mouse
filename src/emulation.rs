@@ -1,3 +1,4 @@
+use crate::clipboard::{Clipboard, ClipboardSync};
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
@@ -7,7 +8,7 @@ use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -77,6 +78,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        clipboard: Clipboard,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -86,6 +88,8 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            clipboard: ClipboardSync::new(clipboard),
+            entered: Default::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -134,6 +138,11 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    clipboard: Rc<ClipboardSync<SocketAddr>>,
+    /// peers currently sending input to this device. `Enter` is
+    /// repeated until acknowledged; this ensures the clipboard is
+    /// requested only once per entry.
+    entered: HashSet<SocketAddr>,
 }
 
 impl ListenTask {
@@ -154,11 +163,21 @@ impl ListenTask {
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                    // the clipboard follows the cursor onto this device
+                                    if self.entered.insert(addr) && self.clipboard.enabled() {
+                                        self.listener.reply(addr, ProtoEvent::ClipboardRequest).await;
+                                    }
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                self.entered.remove(&addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                            }
+                            ProtoEvent::ClipboardRequest => {
+                                if let Some(conn) = self.listener.get_conn(addr).await {
+                                    self.clipboard.send_to(addr, conn);
+                                }
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
@@ -180,6 +199,10 @@ impl ListenTask {
                             _ => {}
                         }
                     }
+                    Some(ListenEvent::ClipboardChunk { chunk, addr }) => {
+                        last_response.insert(addr, Instant::now());
+                        self.clipboard.receive(addr, chunk);
+                    }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
@@ -198,7 +221,10 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        self.entered.remove(&addr);
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -210,6 +236,8 @@ impl ListenTask {
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
+                            self.entered.remove(&addr);
+                            self.clipboard.remove_peer(addr);
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false

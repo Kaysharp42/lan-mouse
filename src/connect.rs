@@ -1,7 +1,8 @@
 use crate::client::ClientManager;
+use crate::clipboard::{self, Clipboard, ClipboardSync};
 use crate::config::local_commit;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
@@ -100,10 +101,15 @@ pub(crate) struct LanMouseConnection {
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    clipboard: Rc<ClipboardSync<ClientHandle>>,
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+    pub(crate) fn new(
+        cert: Certificate,
+        client_manager: ClientManager,
+        clipboard: Clipboard,
+    ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
             cert,
@@ -113,11 +119,29 @@ impl LanMouseConnection {
             recv_rx,
             recv_tx,
             ping_response: Default::default(),
+            clipboard: ClipboardSync::new(clipboard),
         }
     }
 
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
         self.recv_rx.recv().await.expect("channel closed")
+    }
+
+    /// Ask the client for its clipboard, if sharing is enabled and the
+    /// client is connected. Never initiates a connection.
+    pub(crate) async fn request_clipboard(&self, handle: ClientHandle) {
+        if !self.clipboard.enabled() {
+            return;
+        }
+        let Some(addr) = self.client_manager.active_addr(handle) else {
+            return;
+        };
+        let conn = self.conns.lock().await.get(&addr).cloned();
+        if let Some(conn) = conn {
+            if let Err(e) = conn.send(&clipboard::request_message()).await {
+                log::debug!("clipboard request to client {handle} failed: {e}");
+            }
+        }
     }
 
     pub(crate) async fn send(
@@ -161,12 +185,14 @@ impl LanMouseConnection {
                 self.connecting.clone(),
                 self.recv_tx.clone(),
                 self.ping_response.clone(),
+                self.clipboard.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
@@ -175,6 +201,7 @@ async fn connect_to_handle(
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    clipboard: Rc<ClipboardSync<ClientHandle>>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -223,6 +250,7 @@ async fn connect_to_handle(
             conns,
             tx,
             ping_response.clone(),
+            clipboard,
         ));
         return Ok(());
     }
@@ -258,6 +286,7 @@ async fn ping_pong(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
@@ -266,11 +295,12 @@ async fn receive_loop(
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    clipboard: Rc<ClipboardSync<ClientHandle>>,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
-            Ok(event) => {
+    let mut buf = [0u8; MAX_MESSAGE_SIZE];
+    while let Ok(len) = conn.recv(&mut buf).await {
+        match Message::try_from(&buf[..len]) {
+            Ok(Message::Event(event)) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {
                     ProtoEvent::Pong(b) => {
@@ -281,9 +311,11 @@ async fn receive_loop(
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));
                     }
+                    ProtoEvent::ClipboardRequest => clipboard.send_to(handle, conn.clone()),
                     event => tx.send((handle, event)).expect("channel closed"),
                 }
             }
+            Ok(Message::ClipboardChunk(chunk)) => clipboard.receive(handle, chunk),
             // Skip undecodable datagrams without dropping the
             // connection. Each DTLS recv is one framed message, so
             // skipping is safe and keeps us forward-compatible with
@@ -292,6 +324,7 @@ async fn receive_loop(
         }
     }
     log::warn!("recv error");
+    clipboard.remove_peer(handle);
     disconnect(&client_manager, handle, addr, &conns).await;
 }
 

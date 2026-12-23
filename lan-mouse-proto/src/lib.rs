@@ -12,6 +12,19 @@ use thiserror::Error;
 /// type: u8, time: u32, dx: f64, dy: f64
 pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
 
+/// payload bytes per [`ClipboardChunk`]. Keeps the encrypted datagram
+/// well below the 1200 byte DTLS MTU so it is never IP-fragmented.
+pub const CLIPBOARD_CHUNK_SIZE: usize = 1024;
+
+/// type: u8, transfer id: u32, total length: u32, offset: u32
+pub const CLIPBOARD_CHUNK_HEADER_SIZE: usize = size_of::<u8>() + 3 * size_of::<u32>();
+
+/// maximum size of (UTF-8 encoded) clipboard contents shared between devices
+pub const MAX_CLIPBOARD_SIZE: usize = 1 << 20;
+
+/// size of the largest datagram any [`Message`] can take up
+pub const MAX_MESSAGE_SIZE: usize = CLIPBOARD_CHUNK_HEADER_SIZE + CLIPBOARD_CHUNK_SIZE;
+
 /// error type for protocol violations
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -21,6 +34,15 @@ pub enum ProtocolError {
     /// position type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
+    /// message is shorter than its type requires
+    #[error("message truncated")]
+    Truncated,
+    /// the message is a [`ClipboardChunk`], not a [`ProtoEvent`]
+    #[error("not a fixed size event")]
+    NotAnEvent,
+    /// clipboard chunk with inconsistent length / offset
+    #[error("invalid clipboard chunk")]
+    InvalidClipboardChunk,
 }
 
 /// Position of a client
@@ -72,6 +94,12 @@ pub enum ProtoEvent {
     /// recognize the event type silently skip it per the
     /// forward-compat handling in the receive loop.
     Hello { commit: [u8; 8] },
+    /// Ask the peer for its clipboard text. A peer with clipboard
+    /// sharing enabled answers with [`ClipboardChunk`]s over the same
+    /// connection. Sending this request also signals that the sender
+    /// can receive chunks, so old peers (which drop the connection on
+    /// datagrams larger than [`MAX_EVENT_SIZE`]) are never sent any.
+    ClipboardRequest,
 }
 
 impl Display for ProtoEvent {
@@ -93,6 +121,7 @@ impl Display for ProtoEvent {
                 let s = std::str::from_utf8(commit).unwrap_or("????????");
                 write!(f, "Hello({s})")
             }
+            ProtoEvent::ClipboardRequest => write!(f, "clipboard request"),
         }
     }
 }
@@ -112,6 +141,8 @@ pub enum EventType {
     Leave,
     Ack,
     Hello,
+    ClipboardRequest,
+    ClipboardChunk,
 }
 
 impl ProtoEvent {
@@ -135,6 +166,7 @@ impl ProtoEvent {
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
+            ProtoEvent::ClipboardRequest => EventType::ClipboardRequest,
         }
     }
 }
@@ -196,6 +228,8 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+            EventType::ClipboardRequest => Ok(Self::ClipboardRequest),
+            EventType::ClipboardChunk => Err(ProtocolError::NotAnEvent),
         }
     }
 }
@@ -265,9 +299,285 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                         encode_u8(buf, len, *b);
                     }
                 }
+                ProtoEvent::ClipboardRequest => {}
             }
         }
         (buf, len)
+    }
+}
+
+/// One piece of the peer's clipboard text, sent in reply to
+/// [`ProtoEvent::ClipboardRequest`]. Unlike [`ProtoEvent`]s, chunks have
+/// a variable size of up to [`MAX_MESSAGE_SIZE`] bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardChunk {
+    /// identifies the chunks belonging to the same clipboard contents
+    pub transfer_id: u32,
+    /// length of the complete contents in bytes
+    pub total_len: u32,
+    /// position of `data` within the complete contents
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+impl ClipboardChunk {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(CLIPBOARD_CHUNK_HEADER_SIZE + self.data.len());
+        buf.push(EventType::ClipboardChunk.into());
+        buf.extend_from_slice(&self.transfer_id.to_be_bytes());
+        buf.extend_from_slice(&self.total_len.to_be_bytes());
+        buf.extend_from_slice(&self.offset.to_be_bytes());
+        buf.extend_from_slice(&self.data);
+        buf
+    }
+
+    /// decode a chunk; `buf` includes the leading type byte
+    fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < CLIPBOARD_CHUNK_HEADER_SIZE {
+            return Err(ProtocolError::Truncated);
+        }
+        let mut header = &buf[1..CLIPBOARD_CHUNK_HEADER_SIZE];
+        Ok(Self {
+            transfer_id: decode_u32(&mut header)?,
+            total_len: decode_u32(&mut header)?,
+            offset: decode_u32(&mut header)?,
+            data: buf[CLIPBOARD_CHUNK_HEADER_SIZE..].to_vec(),
+        })
+    }
+}
+
+/// Split `data` into [`ClipboardChunk`]s.
+/// `data` must not be longer than [`MAX_CLIPBOARD_SIZE`].
+pub fn clipboard_chunks(
+    transfer_id: u32,
+    data: &[u8],
+) -> impl Iterator<Item = ClipboardChunk> + '_ {
+    assert!(data.len() <= MAX_CLIPBOARD_SIZE);
+    let total_len = data.len() as u32;
+    data.chunks(CLIPBOARD_CHUNK_SIZE)
+        .enumerate()
+        .map(move |(i, data)| ClipboardChunk {
+            transfer_id,
+            total_len,
+            offset: (i * CLIPBOARD_CHUNK_SIZE) as u32,
+            data: data.to_vec(),
+        })
+}
+
+/// any message that can be received over a lan-mouse connection
+#[derive(Clone, Debug)]
+pub enum Message {
+    Event(ProtoEvent),
+    ClipboardChunk(ClipboardChunk),
+}
+
+impl TryFrom<&[u8]> for Message {
+    type Error = ProtocolError;
+
+    fn try_from(buf: &[u8]) -> Result<Self, Self::Error> {
+        let Some(&event_type) = buf.first() else {
+            return Err(ProtocolError::Truncated);
+        };
+        if event_type == u8::from(EventType::ClipboardChunk) {
+            return Ok(Message::ClipboardChunk(ClipboardChunk::decode(buf)?));
+        }
+        // Fixed size events are decoded from a zero padded buffer.
+        // Longer datagrams are cut off; they can only be (future)
+        // event types we don't know, which fail to decode anyway.
+        let mut event = [0u8; MAX_EVENT_SIZE];
+        let len = buf.len().min(MAX_EVENT_SIZE);
+        event[..len].copy_from_slice(&buf[..len]);
+        Ok(Message::Event(event.try_into()?))
+    }
+}
+
+/// Reassembles the clipboard contents sent by a single peer.
+#[derive(Default)]
+pub struct ClipboardAssembler {
+    transfer: Option<Transfer>,
+}
+
+struct Transfer {
+    id: u32,
+    data: Vec<u8>,
+    received: Vec<bool>,
+    missing: usize,
+}
+
+impl ClipboardAssembler {
+    /// Add a chunk. Returns the complete contents once every chunk of a
+    /// transfer has arrived. A chunk with a new transfer id discards the
+    /// incomplete previous transfer (chunks are sent over UDP and may be lost).
+    pub fn push(&mut self, chunk: ClipboardChunk) -> Result<Option<Vec<u8>>, ProtocolError> {
+        let total_len = chunk.total_len as usize;
+        let offset = chunk.offset as usize;
+        if total_len == 0
+            || total_len > MAX_CLIPBOARD_SIZE
+            || offset >= total_len
+            || !offset.is_multiple_of(CLIPBOARD_CHUNK_SIZE)
+            || chunk.data.len() != CLIPBOARD_CHUNK_SIZE.min(total_len - offset)
+        {
+            return Err(ProtocolError::InvalidClipboardChunk);
+        }
+
+        let is_new = self
+            .transfer
+            .as_ref()
+            .is_none_or(|t| t.id != chunk.transfer_id || t.data.len() != total_len);
+        if is_new {
+            let num_chunks = total_len.div_ceil(CLIPBOARD_CHUNK_SIZE);
+            self.transfer = Some(Transfer {
+                id: chunk.transfer_id,
+                data: vec![0; total_len],
+                received: vec![false; num_chunks],
+                missing: num_chunks,
+            });
+        }
+
+        let transfer = self.transfer.as_mut().expect("transfer");
+        let index = offset / CLIPBOARD_CHUNK_SIZE;
+        if !transfer.received[index] {
+            transfer.received[index] = true;
+            transfer.missing -= 1;
+            transfer.data[offset..offset + chunk.data.len()].copy_from_slice(&chunk.data);
+        }
+
+        if transfer.missing == 0 {
+            Ok(self.transfer.take().map(|t| t.data))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(chunk: &ClipboardChunk) -> ClipboardChunk {
+        match Message::try_from(chunk.encode().as_slice()).expect("decode") {
+            Message::ClipboardChunk(c) => c,
+            Message::Event(e) => panic!("expected chunk, got {e}"),
+        }
+    }
+
+    #[test]
+    fn chunk_fits_in_message() {
+        let data = vec![b'x'; CLIPBOARD_CHUNK_SIZE + 1];
+        for chunk in clipboard_chunks(1, &data) {
+            assert!(chunk.encode().len() <= MAX_MESSAGE_SIZE);
+        }
+    }
+
+    #[test]
+    fn clipboard_roundtrip() {
+        let text = "héllo wörld ".repeat(500);
+        let mut assembler = ClipboardAssembler::default();
+        let chunks: Vec<_> = clipboard_chunks(7, text.as_bytes()).collect();
+        assert_eq!(chunks.len(), text.len().div_ceil(CLIPBOARD_CHUNK_SIZE));
+        let mut result = None;
+        // out of order delivery
+        for chunk in chunks.iter().rev() {
+            assert!(result.is_none());
+            result = assembler.push(roundtrip(chunk)).expect("valid chunk");
+        }
+        assert_eq!(result.as_deref(), Some(text.as_bytes()));
+    }
+
+    #[test]
+    fn duplicate_chunk_does_not_complete() {
+        let data = vec![1u8; CLIPBOARD_CHUNK_SIZE * 2];
+        let chunks: Vec<_> = clipboard_chunks(1, &data).collect();
+        let mut assembler = ClipboardAssembler::default();
+        assert!(assembler.push(chunks[0].clone()).unwrap().is_none());
+        assert!(assembler.push(chunks[0].clone()).unwrap().is_none());
+        assert!(assembler.push(chunks[1].clone()).unwrap().is_some());
+    }
+
+    #[test]
+    fn new_transfer_discards_incomplete() {
+        let old = vec![1u8; CLIPBOARD_CHUNK_SIZE * 2];
+        let new = b"new".to_vec();
+        let mut assembler = ClipboardAssembler::default();
+        let first = clipboard_chunks(1, &old).next().unwrap();
+        assert!(assembler.push(first).unwrap().is_none());
+        let new_chunk = clipboard_chunks(2, &new).next().unwrap();
+        assert_eq!(assembler.push(new_chunk).unwrap(), Some(new));
+    }
+
+    #[test]
+    fn invalid_chunks_rejected() {
+        let mut assembler = ClipboardAssembler::default();
+        let bad = [
+            // empty
+            ClipboardChunk {
+                transfer_id: 0,
+                total_len: 0,
+                offset: 0,
+                data: vec![],
+            },
+            // too large
+            ClipboardChunk {
+                transfer_id: 0,
+                total_len: MAX_CLIPBOARD_SIZE as u32 + 1,
+                offset: 0,
+                data: vec![0; CLIPBOARD_CHUNK_SIZE],
+            },
+            // data longer than announced
+            ClipboardChunk {
+                transfer_id: 0,
+                total_len: 2,
+                offset: 0,
+                data: vec![0; 3],
+            },
+            // misaligned offset
+            ClipboardChunk {
+                transfer_id: 0,
+                total_len: 2048,
+                offset: 1,
+                data: vec![0; 1024],
+            },
+            // offset past the end
+            ClipboardChunk {
+                transfer_id: 0,
+                total_len: 2,
+                offset: 1024,
+                data: vec![0; 1],
+            },
+        ];
+        for chunk in bad {
+            assert!(assembler.push(chunk).is_err());
+        }
+    }
+
+    #[test]
+    fn truncated_chunk_rejected() {
+        let buf = [u8::from(EventType::ClipboardChunk), 0, 0];
+        assert!(Message::try_from(&buf[..]).is_err());
+    }
+
+    #[test]
+    fn events_still_decode() {
+        for event in [
+            ProtoEvent::Ping,
+            ProtoEvent::Leave(3),
+            ProtoEvent::ClipboardRequest,
+            ProtoEvent::Hello {
+                commit: *b"abcdefgh",
+            },
+        ] {
+            let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+            match Message::try_from(&buf[..len]).expect("decode") {
+                Message::Event(e) => assert_eq!(e.to_string(), event.to_string()),
+                Message::ClipboardChunk(_) => panic!("expected event"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_long_message_is_an_error() {
+        let buf = vec![0xff; MAX_MESSAGE_SIZE];
+        assert!(Message::try_from(buf.as_slice()).is_err());
     }
 }
 

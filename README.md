@@ -395,6 +395,10 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# share text clipboard contents with connected devices (defaults to true).
+# Set to false to disable. See "Clipboard sharing" below.
+clipboard = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
@@ -425,6 +429,22 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+### Clipboard sharing
+The text clipboard follows the cursor: text copied on one device can be pasted on
+the device the cursor moves to, in both directions. This is enabled by default.
+Set `clipboard = false` on either device to turn it off; the setting is picked up
+without a restart.
+
+- Only text is shared (up to 1 MiB). Images and files are not.
+- Contents are only sent when they changed, so moving the cursor back and forth
+  does not replace a copied image with older text.
+- Contents are encrypted like all other traffic, but are sent to every authorized device
+  you move the cursor to. Turn this off if you copy secrets you don't want on the other devices.
+- Supported on Windows, MacOS, X11 and Wayland compositors implementing the
+  `wlr-data-control` or `ext-data-control` protocol (Hyprland, Sway and other wlroots compositors, KDE).
+  GNOME does not offer this protocol.
+- Older Lan Mouse versions on the other device are unaffected; they simply don't share the clipboard.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.
@@ -439,7 +459,7 @@ Where `left` can be either `left`, `right`, `top` or `bottom`.
 - [ ] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+- [x] Clipboard support (text)
 
 
 ## Detailed OS Support

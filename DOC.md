@@ -51,6 +51,33 @@ sequenceDiagram
     Bob-->>-Alice: Ack (Keyboard Layout)
 ```
 
+## Clipboard
+
+Clipboard sharing (on by default, disabled with `clipboard = false`) reuses the DTLS connection of
+each client. The device that is about to receive input pulls the clipboard,
+so a peer is only ever sent clipboard data after asking for it. This matters
+because old versions read events into a fixed size buffer and drop the
+connection on larger datagrams.
+
+```mermaid
+sequenceDiagram
+    Alice->>Bob: Enter
+    Bob-->>Alice: Ack
+    Bob->>Alice: ClipboardRequest
+    Alice-->>Bob: ClipboardChunk ... (only if changed)
+    Note over Alice,Bob: input is sent to Bob
+    Alice->>Bob: Leave
+    Alice->>Bob: ClipboardRequest
+    Bob-->>Alice: ClipboardChunk ... (only if changed)
+```
+
+Chunks carry a transfer id, the total length and an offset, and hold at most
+1024 bytes so the datagram stays below the DTLS MTU. The receiver reassembles
+them (`ClipboardAssembler` in `lan-mouse-proto`); a transfer with a lost chunk
+is discarded once the next one starts. The local clipboard is accessed from
+a dedicated thread (`src/clipboard.rs`), which also keeps serving the
+selection on X11.
+
 ## Problems
 The general Idea is to have a bidirectional connection by default, meaning
 any connected device can not only receive events but also send events back.

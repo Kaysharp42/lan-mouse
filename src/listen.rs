@@ -1,5 +1,5 @@
 use futures::{Stream, StreamExt};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{ClipboardChunk, MAX_EVENT_SIZE, MAX_MESSAGE_SIZE, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -37,6 +37,10 @@ type ArcConn = Arc<dyn Conn + Send + Sync>;
 pub(crate) enum ListenEvent {
     Msg {
         event: ProtoEvent,
+        addr: SocketAddr,
+    },
+    ClipboardChunk {
+        chunk: ClipboardChunk,
         addr: SocketAddr,
     },
     Accept {
@@ -214,6 +218,15 @@ impl LanMouseListener {
         }
     }
 
+    pub(crate) async fn get_conn(&self, addr: SocketAddr) -> Option<ArcConn> {
+        self.conns
+            .lock()
+            .await
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(_, c)| c.clone())
+    }
+
     pub(crate) async fn get_certificate_fingerprint(&self, addr: SocketAddr) -> Option<String> {
         if let Some(conn) = self
             .conns
@@ -251,12 +264,15 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    let mut b = [0u8; MAX_EVENT_SIZE];
+    let mut b = [0u8; MAX_MESSAGE_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
-            Ok(event) => dtls_tx
+    while let Ok(len) = conn.recv(&mut b).await {
+        match Message::try_from(&b[..len]) {
+            Ok(Message::Event(event)) => dtls_tx
                 .send(ListenEvent::Msg { event, addr })
+                .expect("channel closed"),
+            Ok(Message::ClipboardChunk(chunk)) => dtls_tx
+                .send(ListenEvent::ClipboardChunk { chunk, addr })
                 .expect("channel closed"),
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep

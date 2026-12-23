@@ -443,6 +443,9 @@ impl CaptureTask {
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
+
+            // the clipboard follows the cursor back to this device
+            self.conn.request_clipboard(handle).await;
         }
         capture.release().await
     }

@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::Clipboard,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -67,6 +68,8 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// clipboard sharing
+    clipboard: Clipboard,
 }
 
 #[derive(Debug)]
@@ -94,13 +97,14 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let clipboard = Clipboard::new(config.clipboard());
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), clipboard.clone());
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(emulation_backend, listener, clipboard.clone());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -123,6 +127,7 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            clipboard,
         };
         Ok(service)
     }
@@ -259,6 +264,7 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.clipboard.set_enabled(self.config.clipboard());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
